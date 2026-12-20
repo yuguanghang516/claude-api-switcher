@@ -134,6 +134,41 @@ class DatabaseManager:
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_models_status ON models(status)")
 
         conn.commit()
+        self._repair_usage(conn)
+
+    @staticmethod
+    def _repair_usage(conn):
+        """Rebuild only old aggregates whose full request history is available."""
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("CREATE TABLE IF NOT EXISTS usage_migrations (name TEXT PRIMARY KEY)")
+            if conn.execute("SELECT 1 FROM usage_migrations WHERE name='exclude_codex'").fetchone():
+                return
+            groups = conn.execute("""
+                SELECT date(request_time,'unixepoch','localtime') AS day, model,
+                       COUNT(*) AS original_count,
+                       SUM(CASE WHEN client_source='codex' THEN 1 ELSE 0 END) AS excluded,
+                       MIN(request_time), MAX(request_time)
+                FROM request_logs GROUP BY day, model HAVING excluded > 0
+            """).fetchall()
+            for day, model, count, excluded, start, end in groups:
+                params = (day, model, count)
+                if excluded == count:
+                    conn.execute("""DELETE FROM token_stats
+                        WHERE stat_date=? AND model=? AND total_requests=?""", params)
+                    continue
+                conn.execute("""
+                    UPDATE token_stats SET
+                      (total_requests, success_requests, failed_requests, input_tokens,
+                       output_tokens, total_tokens, avg_response_time_ms) =
+                      (SELECT COUNT(*), SUM(status='success'), SUM(status!='success'),
+                              SUM(input_tokens), SUM(output_tokens), SUM(total_tokens),
+                              AVG(response_time_ms)
+                       FROM request_logs WHERE model=? AND request_time BETWEEN ? AND ?
+                         AND client_source IS NOT 'codex')
+                    WHERE stat_date=? AND model=? AND total_requests=?
+                """, (model, start, end, *params))
+            conn.execute("INSERT INTO usage_migrations VALUES ('exclude_codex')")
 
     # ==================== 供应商管理 ====================
 
@@ -372,8 +407,7 @@ class DatabaseManager:
     def log_request(self, log: Dict[str, Any]):
         """记录请求日志"""
         try:
-            with self._lock:
-                conn = self._get_conn()
+            with self._lock, self._get_conn() as conn:
                 now = int(time.time())
                 conn.execute("""
                     INSERT INTO request_logs (request_time, model, provider, input_tokens,
@@ -394,8 +428,9 @@ class DatabaseManager:
                     log.get("client_source", "other"),
                 ))
 
-                # 更新统计
-                stat_date = date.today().isoformat()
+                if log.get("client_source") == "codex":
+                    return
+                stat_date = datetime.fromtimestamp(now).date().isoformat()
                 conn.execute("""
                     INSERT INTO token_stats (stat_date, model, total_requests, success_requests,
                                           failed_requests, input_tokens, output_tokens, total_tokens,
@@ -408,7 +443,7 @@ class DatabaseManager:
                         input_tokens = input_tokens + ?,
                         output_tokens = output_tokens + ?,
                         total_tokens = total_tokens + ?,
-                        avg_response_time_ms = (avg_response_time_ms * total_requests + ?) / (total_requests + 1)
+                        avg_response_time_ms = (1.0 * avg_response_time_ms * total_requests + ?) / (total_requests + 1)
                 """, (
                     stat_date,
                     log.get("model", ""),
@@ -427,8 +462,7 @@ class DatabaseManager:
                     log.get("response_time_ms", 0),
                 ))
 
-                conn.commit()
-        except Exception as e:
+        except Exception:
             # 日志写入失败不应影响主流程
             pass
 
@@ -436,7 +470,7 @@ class DatabaseManager:
         """获取最近的请求日志"""
         conn = self._get_conn()
         rows = conn.execute("""
-            SELECT * FROM request_logs ORDER BY request_time DESC LIMIT ?
+            SELECT * FROM request_logs ORDER BY request_time DESC, id DESC LIMIT ?
         """, (limit,)).fetchall()
         return [dict(r) for r in rows]
 
@@ -447,13 +481,13 @@ class DatabaseManager:
         try:
             dt = datetime.strptime(target_date, "%Y-%m-%d")
             start = int(dt.replace(hour=0, minute=0, second=0).timestamp())
-            end = start + 86400
+            end = int((dt + timedelta(days=1)).timestamp())
         except ValueError:
             return []
 
         rows = conn.execute("""
             SELECT * FROM request_logs WHERE request_time >= ? AND request_time < ?
-            ORDER BY request_time DESC
+            ORDER BY request_time DESC, id DESC
         """, (start, end)).fetchall()
         return [dict(r) for r in rows]
 
@@ -461,7 +495,7 @@ class DatabaseManager:
         """获取指定模型的日志"""
         conn = self._get_conn()
         rows = conn.execute("""
-            SELECT * FROM request_logs WHERE model=? ORDER BY request_time DESC LIMIT ?
+            SELECT * FROM request_logs WHERE model=? ORDER BY request_time DESC, id DESC LIMIT ?
         """, (model, limit)).fetchall()
         return [dict(r) for r in rows]
 
@@ -521,7 +555,7 @@ class DatabaseManager:
                 COALESCE(SUM(input_tokens), 0) as input_tokens,
                 COALESCE(SUM(output_tokens), 0) as output_tokens,
                 COALESCE(SUM(total_tokens), 0) as total_tokens,
-                COALESCE(AVG(avg_response_time_ms), 0) as avg_response_time
+                COALESCE(1.0 * SUM(avg_response_time_ms * total_requests) / SUM(total_requests), 0) as avg_response_time
             FROM token_stats WHERE stat_date = ?
         """, (today,)).fetchone()
         return dict(row) if row else {}
@@ -537,7 +571,7 @@ class DatabaseManager:
                 COALESCE(SUM(input_tokens), 0) as input_tokens,
                 COALESCE(SUM(output_tokens), 0) as output_tokens,
                 COALESCE(SUM(total_tokens), 0) as total_tokens,
-                COALESCE(AVG(avg_response_time_ms), 0) as avg_response_time
+                COALESCE(1.0 * SUM(avg_response_time_ms * total_requests) / SUM(total_requests), 0) as avg_response_time
             FROM token_stats WHERE stat_date = ?
         """, (target_date,)).fetchone()
         return dict(row) if row else {}
@@ -584,16 +618,16 @@ class DatabaseManager:
 
         # 总请求数
         total_requests = conn.execute(
-            "SELECT COUNT(*) FROM request_logs"
+            "SELECT COUNT(*) FROM request_logs WHERE client_source IS NOT 'codex'"
         ).fetchone()[0]
 
         # 最近 7 天统计
-        week_ago = (date.today() - timedelta(days=7)).isoformat()
+        week_ago = (date.today() - timedelta(days=6)).isoformat()
         week_stats = conn.execute("""
             SELECT COALESCE(SUM(total_requests), 0) as requests,
                    COALESCE(SUM(total_tokens), 0) as tokens
-            FROM token_stats WHERE stat_date >= ?
-        """, (week_ago,)).fetchone()
+            FROM token_stats WHERE stat_date BETWEEN ? AND ?
+        """, (week_ago, today)).fetchone()
 
         return {
             "today_requests": today_stats.get("total_requests", 0),

@@ -127,6 +127,7 @@ def test_failover_switches_after_timeout_while_budget_remains(monkeypatch):
     assert response.status_code == 200
     assert used_model == "claude-b"
     assert calls == ["gemini-a", "claude-b"]
+    assert router.status()["last_event"].reason == "请求超时后自动切换"
 
 
 def test_forward_uses_one_immutable_configuration_generation(monkeypatch):

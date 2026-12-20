@@ -206,11 +206,15 @@ class GcliModelFailover:
         last_exception = None
         last_model = ""
         first_model = candidates[0]
+        reasons = []
         started = self._clock()
         for model in candidates:
             remaining = self.total_timeout - (self._clock() - started)
             if remaining <= 0:
                 break
+            if last_response is not None:
+                last_response.close()
+                last_response = None
             request_payload = dict(payload)
             request_payload["model"] = model
             try:
@@ -221,9 +225,8 @@ class GcliModelFailover:
                 )
             except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
                 last_exception = exc
+                reasons.append("请求超时" if isinstance(exc, requests.Timeout) else "连接失败")
                 continue
-            if last_response is not None:
-                last_response.close()
             last_response = response
             last_model = model
             if response.status_code == 200:
@@ -233,12 +236,15 @@ class GcliModelFailover:
                         if snapshot.generation == self._generation:
                             self._last_event = GcliFailoverEvent(
                                 from_model=first_model, to_model=model,
-                                reason="429 额度耗尽后自动切换", timestamp=int(time.time()))
+                                reason="、".join(dict.fromkeys(reasons)) + "后自动切换",
+                                timestamp=int(time.time()))
                 return response, model
             if response.status_code == 429:
+                reasons.append("429 限流或额度不足")
                 self.report_rate_limit(model, snapshot.generation)
                 continue
             if response.status_code >= 500:
+                reasons.append(f"上游 HTTP {response.status_code}")
                 continue
             # Authentication and request-shape failures must not be hidden by another model.
             return response, model

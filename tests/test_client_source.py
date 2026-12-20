@@ -21,6 +21,30 @@ def test_provider_usage_excludes_codex_rows(tmp_path):
     rows = db.get_usage_by_provider()
     assert rows[0]["total_requests"] == 1
     assert rows[0]["total_tokens"] == 15
+    assert db.get_dashboard_stats()["today_tokens"] == 15
+    assert db.get_dashboard_stats()["total_requests"] == 1
+    assert len(db.get_recent_logs()) == 2
+    db.close()
+
+
+def test_usage_upgrade_and_week_boundary(tmp_path):
+    from datetime import date, timedelta
+    db = DatabaseManager(str(tmp_path))
+    db.log_request({"model": "a", "total_tokens": 10, "response_time_ms": 100})
+    db.log_request({"model": "a", "total_tokens": 40, "client_source": "codex"})
+    conn = db._get_conn()
+    with conn:
+        conn.execute("DELETE FROM usage_migrations")
+        conn.execute("UPDATE token_stats SET total_requests=2, total_tokens=50")
+        conn.execute("INSERT INTO token_stats(stat_date, model, total_tokens) VALUES (?, 'b', 900)",
+                     ((date.today() - timedelta(days=7)).isoformat(),))
+    db.close()
+    db = DatabaseManager(str(tmp_path))
+    assert db.get_dashboard_stats()["week_tokens"] == 10
+    for _ in range(3):
+        db.log_request({"model": "c", "response_time_ms": 500})
+    assert db.get_dashboard_stats()["avg_response_time"] == 400
+    db.close()
 
 
 def test_existing_database_gets_client_source_column(tmp_path):
